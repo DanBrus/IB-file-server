@@ -1,0 +1,1 @@
+docker run -e FILESERVER_STORAGE_DIR=/srv/files -v data:/srv/files -p 8081:8081 ib-file-server
