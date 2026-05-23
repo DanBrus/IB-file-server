@@ -2,17 +2,19 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import AsyncIterator, Optional
+from typing import AsyncIterator, Dict, Optional
 
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, Response
 
 from file_storage_service import FileStorageConfig, FileStorageService
 from file_server_models import (
-    UploadResponse,
     ClearUnusedRequest,
     ClearUnusedResponse,
+    FileMetadata,
+    MetadataBatchRequest,
+    UploadResponse,
 )
 
 app = FastAPI(title="FileServer", version="0.1")
@@ -73,6 +75,25 @@ async def upload_file(file: UploadFile = File(...)):
         await file.close()
 
     return UploadResponse(id=file_id, url=f"/res/{file_id}")
+
+
+@app.post("/res/meta/batch", response_model=Dict[str, Optional[FileMetadata]])
+def get_file_metadata_batch(req: MetadataBatchRequest):
+    svc: FileStorageService = app.state.storage
+    return svc.get_metadata_batch(req.ids)
+
+
+@app.post("/res/meta", response_model=Optional[FileMetadata])
+def update_file_metadata(
+    payload: FileMetadata,
+    id: str = Query(...),
+):
+    svc: FileStorageService = app.state.storage
+
+    if not svc.set_metadata(id, payload.dict()):
+        raise HTTPException(status_code=404, detail=f"Unknown file id: {id}")
+
+    return svc.get_metadata(id)
 
 
 @app.get("/res/{file_id}")

@@ -11,6 +11,8 @@ import requests
 BASE_URL = os.environ.get("FILESERVER_URL", "http://127.0.0.1:8081").rstrip("/")
 UPLOAD_URL = f"{BASE_URL}/res"
 CLEAR_URL = f"{BASE_URL}/res/clear-unused"
+META_BATCH_URL = f"{BASE_URL}/res/meta/batch"
+META_URL = f"{BASE_URL}/res/meta"
 
 
 # --- tiny PNG fixtures (different bytes => different sha256 => different id) ---
@@ -65,6 +67,20 @@ def clear_unused(keep_ids: List[str]) -> int:
     j = r.json()
     assert_ok("removed" in j, f"clear_unused response missing removed: {j}")
     return int(j["removed"])
+
+
+def get_metadata_batch(ids: List[str]) -> dict:
+    r = requests.post(META_BATCH_URL, json={"ids": ids}, timeout=15)
+    assert_ok(r.status_code == 200, f"get_metadata_batch failed: {r.status_code} {r.text}")
+    j = r.json()
+    assert_ok(isinstance(j, dict), f"get_metadata_batch response must be a dict: {j}")
+    return j
+
+
+def update_metadata(file_id: str, metadata: dict) -> dict | None:
+    r = requests.post(META_URL, params={"id": file_id}, json=metadata, timeout=15)
+    assert_ok(r.status_code == 200, f"update_metadata failed: {r.status_code} {r.text}")
+    return r.json()
 
 
 def wipe_all() -> None:
@@ -162,6 +178,55 @@ def test_4_mixed_uploads_one_reuploaded_keep_one() -> None:
         assert_ok(code == 404, f"Removed file should be 404 for {file_id}, got {code}")
 
 
+def test_5_metadata_roundtrip_and_clear() -> None:
+    wipe_all()
+
+    file_id = upload_image("meta.png", PNG_RED)
+
+    before = get_metadata_batch([file_id, "missing-id"])
+    assert_ok(before.get(file_id) is None, f"Expected null metadata before update, got {before}")
+    assert_ok(
+        before.get("missing-id") is None,
+        f"Expected null metadata for missing id, got {before}",
+    )
+
+    updated = update_metadata(file_id, {"author": "Alice"})
+    assert_ok(updated == {"author": "Alice"}, f"Unexpected metadata update response: {updated}")
+
+    after = get_metadata_batch([file_id])
+    assert_ok(
+        after.get(file_id) == {"author": "Alice"},
+        f"Expected persisted metadata after update, got {after}",
+    )
+
+    clear_unused([])
+
+    after_clear = get_metadata_batch([file_id])
+    assert_ok(
+        after_clear.get(file_id) is None,
+        f"Expected metadata to be removed after clear_unused, got {after_clear}",
+    )
+
+
+def test_6_metadata_survives_dedup() -> None:
+    wipe_all()
+
+    first_id = upload_image("dup-meta.png", PNG_GREEN)
+    update_metadata(first_id, {"author": "Bob"})
+
+    second_id = upload_image("dup-meta-again.png", PNG_GREEN)
+    assert_ok(
+        first_id == second_id,
+        f"Expected same id for dedup upload after metadata update, got {first_id} and {second_id}",
+    )
+
+    metadata = get_metadata_batch([second_id])
+    assert_ok(
+        metadata.get(second_id) == {"author": "Bob"},
+        f"Expected metadata to survive dedup upload, got {metadata}",
+    )
+
+
 def main() -> int:
 
     test_1_and_2_single_upload_get_delete()
@@ -175,6 +240,12 @@ def main() -> int:
 
     test_4_mixed_uploads_one_reuploaded_keep_one()
     print("OK: test 4 (mixed + dedup + keep one)")
+
+    test_5_metadata_roundtrip_and_clear()
+    print("OK: test 5 (metadata roundtrip + clear)")
+
+    test_6_metadata_survives_dedup()
+    print("OK: test 6 (metadata survives dedup)")
 
     # final cleanup
     wipe_all()

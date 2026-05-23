@@ -4,18 +4,20 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import os
-import uuid
 import mimetypes
+import os
+import threading
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import AsyncIterator, Dict, Optional, Iterable, Set
+from typing import Any, AsyncIterator, Dict, Iterable, Optional, Set
 
 
 @dataclass(frozen=True)
 class FileStorageConfig:
     storage_dir: Path
     index_filename: str = "pathes.json"
+    metadata_filename: str = "metadata.json"
 
 
 @dataclass(frozen=True)
@@ -41,10 +43,12 @@ class FileStorageService:
         self._cfg.storage_dir.mkdir(parents=True, exist_ok=True)
 
         self._index_path = self._cfg.storage_dir / self._cfg.index_filename
+        self._metadata_path = self._cfg.storage_dir / self._cfg.metadata_filename
         self._id_to_path: Dict[str, str] = {}
+        self._id_to_metadata: Dict[str, Optional[Dict[str, Any]]] = {}
 
         # async-safety
-        self._kv_lock = asyncio.Lock()
+        self._kv_lock = threading.RLock()
         self._hash_locks_guard = asyncio.Lock()
         self._hash_locks: Dict[str, asyncio.Lock] = {}
 
@@ -53,48 +57,124 @@ class FileStorageService:
     # ----------------------------
     # Persistence
     # ----------------------------
-    def _load(self) -> None:
-        if not self._index_path.exists():
-            self._id_to_path = {}
-            return
+    @staticmethod
+    def _load_json_object(path: Path) -> Dict[str, Any]:
+        if not path.exists():
+            return {}
 
-        data = json.loads(self._index_path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
-            raise RuntimeError(f"Invalid index file: {self._index_path} (expected JSON object)")
+            raise RuntimeError(f"Invalid index file: {path} (expected JSON object)")
+        return data
+
+    @staticmethod
+    def _normalize_metadata_value(value: Any) -> Optional[Dict[str, Any]]:
+        if value is None:
+            return None
+        if not isinstance(value, dict):
+            return None
+
+        author = value.get("author")
+        if not isinstance(author, str):
+            return None
+
+        normalized_author = author.strip()
+        if not normalized_author:
+            return None
+
+        return {"author": normalized_author}
+
+    @staticmethod
+    def _copy_metadata_value(value: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+        return dict(value) if isinstance(value, dict) else None
+
+    def _load(self) -> None:
+        paths_raw = self._load_json_object(self._index_path)
+        metadata_raw = self._load_json_object(self._metadata_path)
 
         id_to_path: Dict[str, str] = {}
-        for k, v in data.items():
+        for k, v in paths_raw.items():
             if isinstance(k, str) and isinstance(v, str):
                 id_to_path[k] = v
         self._id_to_path = id_to_path
 
-    def _dump(self) -> None:
-        tmp = self._index_path.with_suffix(self._index_path.suffix + ".tmp")
+        id_to_metadata: Dict[str, Optional[Dict[str, Any]]] = {}
+        for k, v in metadata_raw.items():
+            if not isinstance(k, str) or k not in self._id_to_path:
+                continue
+            id_to_metadata[k] = self._normalize_metadata_value(v)
+
+        for id_ in self._id_to_path:
+            id_to_metadata.setdefault(id_, None)
+        self._id_to_metadata = id_to_metadata
+
+    def _dump_json_object(self, path: Path, payload: Dict[str, Any]) -> None:
+        tmp = path.with_suffix(path.suffix + ".tmp")
         tmp.write_text(
-            json.dumps(self._id_to_path, ensure_ascii=False, indent=2),
+            json.dumps(payload, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
-        tmp.replace(self._index_path)
+        tmp.replace(path)
+
+    def _dump_paths(self) -> None:
+        self._dump_json_object(self._index_path, self._id_to_path)
+
+    def _dump_metadata(self) -> None:
+        self._dump_json_object(self._metadata_path, self._id_to_metadata)
+
+    def _dump_all(self) -> None:
+        self._dump_paths()
+        self._dump_metadata()
 
     # ----------------------------
     # KV API
     # ----------------------------
+    def has_id(self, id_: str) -> bool:
+        return id_ in self._id_to_path
+
     def get_path(self, id_: str) -> Optional[str]:
         return self._id_to_path.get(id_)
 
     def upsert(self, id_: str, path: str) -> None:
-        self._id_to_path[id_] = path
-        self._dump()
+        with self._kv_lock:
+            self._id_to_path[id_] = path
+            self._id_to_metadata.setdefault(id_, None)
+            self._dump_all()
 
     def remove(self, id_: str) -> bool:
-        if id_ in self._id_to_path:
-            self._id_to_path.pop(id_)
-            self._dump()
-            return True
-        return False
+        with self._kv_lock:
+            if id_ in self._id_to_path:
+                self._id_to_path.pop(id_)
+                self._id_to_metadata.pop(id_, None)
+                self._dump_all()
+                return True
+            return False
 
     def snapshot(self) -> Dict[str, str]:
         return dict(self._id_to_path)
+
+    def get_metadata(self, id_: str) -> Optional[Dict[str, Any]]:
+        if id_ not in self._id_to_path:
+            return None
+        return self._copy_metadata_value(self._id_to_metadata.get(id_))
+
+    def get_metadata_batch(self, ids: Iterable[str]) -> Dict[str, Optional[Dict[str, Any]]]:
+        return {
+            id_: self._copy_metadata_value(self._id_to_metadata.get(id_))
+            if id_ in self._id_to_path
+            else None
+            for id_ in ids
+        }
+
+    def set_metadata(self, id_: str, metadata: Optional[Dict[str, Any]]) -> bool:
+        if id_ not in self._id_to_path:
+            return False
+
+        normalized_metadata = self._normalize_metadata_value(metadata)
+        with self._kv_lock:
+            self._id_to_metadata[id_] = normalized_metadata
+            self._dump_metadata()
+        return True
 
     # ----------------------------
     # Helpers
@@ -185,37 +265,39 @@ class FileStorageService:
                 os.replace(tmp_path, final_path)
 
             # Update KV (id == sha256 hex)
-            async with self._kv_lock:
+            with self._kv_lock:
                 self._id_to_path[sha] = final_name
-                self._dump()
+                self._id_to_metadata.setdefault(sha, None)
+                self._dump_all()
 
         return sha
     
     def clear_unused(self, keep_ids: Iterable[str]) -> None:
         """
-        Deletes files (and KV entries) for ids that are NOT in keep_ids.
-        Not thread/async-safe by design (caller must serialize calls).
+        Deletes files, KV entries and metadata for ids that are NOT in keep_ids.
         """
         keep: Set[str] = set(keep_ids)
 
-        to_delete = [id_ for id_ in self._id_to_path.keys() if id_ not in keep]
+        with self._kv_lock:
+            to_delete = [id_ for id_ in self._id_to_path.keys() if id_ not in keep]
 
-        for id_ in to_delete:
-            rel = self._id_to_path.get(id_)
-            if rel:
-                file_path = (self._cfg.storage_dir / rel).resolve()
-                try:
-                    root = self._cfg.storage_dir.resolve()
-                    file_path.relative_to(root)  # prevent deleting outside storage dir
-                    if file_path.exists() and file_path.is_file():
-                        file_path.unlink()
-                except Exception:
-                    # intentionally ignore: "best effort" cleanup
-                    pass
+            for id_ in to_delete:
+                rel = self._id_to_path.get(id_)
+                if rel:
+                    file_path = (self._cfg.storage_dir / rel).resolve()
+                    try:
+                        root = self._cfg.storage_dir.resolve()
+                        file_path.relative_to(root)  # prevent deleting outside storage dir
+                        if file_path.exists() and file_path.is_file():
+                            file_path.unlink()
+                    except Exception:
+                        # intentionally ignore: "best effort" cleanup
+                        pass
 
-            self._id_to_path.pop(id_, None)
+                self._id_to_path.pop(id_, None)
+                self._id_to_metadata.pop(id_, None)
 
-        self._dump()
+            self._dump_all()
     
     def load(self, id_: str, *, immutable: bool = True) -> Optional[LoadedFile]:
         """
